@@ -1,223 +1,228 @@
-# Nexus-Battle-Commerce
+<div align="center">
 
-Servicio de comercio de Nexus Battles VI. Implementa el bounded context **Commerce**: pedidos, líneas, totales y su ciclo de vida.
+<img src="docs/media/logo.webp" alt="The Nexus Battles VI" width="420" />
 
-Este repositorio contiene código y Pull Requests. No contiene Issues ni Product Backlog: la fuente única de verdad es [Nexus-Battle-Management](https://github.com/Nexus-Battle-VI/Nexus-Battle-Management).
+# 🛒 Nexus Battles VI — Commerce
 
-- **Team propietario:** Team Beta
-- **Arquitectura interna:** Clean + Hexagonal, con puertos y adaptadores
-- **Base de datos objetivo:** PostgreSQL (ver limitaciones más abajo)
-- **Documentación técnica del sistema:** [Nexus-Battle-Infrastructure](https://github.com/Nexus-Battle-VI/Nexus-Battle-Infrastructure)
+**La tienda: carrito, lista de deseos, pedidos y un pago simulado que entrega de verdad.**
 
-## Pago académico simulado
+<img src="https://img.shields.io/badge/NestJS-11-E0234E?style=for-the-badge&logo=nestjs&logoColor=white" alt="NestJS 11" />
+<img src="https://img.shields.io/badge/TypeScript-5.9-3178C6?style=for-the-badge&logo=typescript&logoColor=white" alt="TypeScript 5.9" />
+<img src="https://img.shields.io/badge/PostgreSQL-datos-4169E1?style=for-the-badge&logo=postgresql&logoColor=white" alt="PostgreSQL datos" />
+<img src="https://img.shields.io/badge/Pruebas-27%20archivos-C21325?style=for-the-badge&logo=jest&logoColor=white" alt="Pruebas 27 archivos" />
+<img src="https://img.shields.io/badge/Licencia-MIT-F2C14E?style=for-the-badge" alt="Licencia MIT" />
 
-HU-59 recibe los cuatro campos del formulario y ejecuta una pasarela simulada: no mueve dinero. La integración HTTP reserva el lote en Catalog y entrega objetos reales en Player/Inventory. Conserva referencia y máscara, nunca los datos completos de tarjeta. El estado y la recuperación se describen en [arquitectura](docs/architecture.md).
+<img src="docs/media/demo.gif" alt="Compra completa: de la tienda al carrito, el formulario de pago y la confirmación" width="800" />
 
-## Las tres decisiones que gobiernan el dominio
+[🎯 Qué hace](#-qué-hace) · [🧱 Arquitectura](#-arquitectura) · [🔁 La saga](#-la-compra-como-saga) · [🔧 Cómo se hizo](#-cómo-se-hizo) · [🚀 Pruébalo](#-pruébalo-en-tu-equipo) · [🇺🇸 English](#-english)
 
-**1. El precio se congela al añadir la línea.** El pedido conserva el importe que el catálogo devolvió en ese momento, no una referencia viva. Si el precio se consultara al confirmar, un cambio en Catalog alteraría de forma retroactiva lo que la persona vio al comprar.
+</div>
 
-```text
-anadir espada (catalogo dice 15.000)  -> linea a 15.000
-Catalog sube el precio a 20.000
-anadir 2 espadas mas                  -> se acumulan al precio original: 3 x 15.000
+---
+
+## 🎯 Qué hace
+
+Commerce lleva una compra desde el carrito hasta el inventario del jugador. **El dinero es simulado; la entrega no**: al terminar, el producto está en el inventario y el correo en camino.
+
+|                        |                                                   |
+| ---------------------- | ------------------------------------------------- |
+| 🛍️ **Carrito**         | Se guarda en la cuenta y se puede retomar         |
+| 💜 **Lista de deseos** | Productos guardados para después                  |
+| 💳 **Pago simulado**   | Valida el formulario y nunca mueve dinero         |
+| 📦 **Entrega**         | Reserva en el catálogo y entrega en el inventario |
+| 📧 **Confirmación**    | Correo con el resumen, con reintentos             |
+| 🧾 **Pedidos**         | Historial con el precio congelado al comprar      |
+
+<table>
+<tr>
+<td align="center" width="50%"><img src="docs/media/tienda.webp" alt="Tienda en tema oscuro" /><br /><sub>Tienda</sub></td>
+<td align="center" width="50%"><img src="docs/media/tienda-claro.webp" alt="Tienda en tema claro" /><br /><sub>También en tema claro</sub></td>
+</tr>
+</table>
+
+<sub>Las pantallas son de [Nexus-Battle-Web](https://github.com/Dabji/Nexus-Battle-Web), grabadas con datos de prueba.</sub>
+
+## 🧱 Arquitectura
+
+Clean + Hexagonal: el dominio no conoce NestJS ni la base de datos, y ESLint lo comprueba en cada PR.
+
+```mermaid
+flowchart LR
+  web["🎮 Web"] -->|"HTTP + token"| entrada
+  subgraph srv["🛒 Commerce"]
+    direction LR
+    entrada["Adaptadores<br/>de entrada"] --> casos["Casos de uso"] --> dominio["Dominio<br/>pedido, precio, pago"]
+    casos --> salida["Adaptadores<br/>de salida"]
+  end
+  salida --> base[("PostgreSQL")]
+  salida -->|"precio y reserva"| cat["📚 Catalog"]
+  salida -->|"entrega"| inv["🎒 Player-Inventory"]
+  salida -->|"correo"| notif["🔔 Notifications"]
 ```
 
-**2. El total se calcula, no se almacena.** Un total almacenado puede quedar desincronizado de las líneas que lo justifican, y esa divergencia es invisible hasta que alguien la reclama.
+- El precio se **congela en cada línea** al comprar: cambiar el catálogo no altera un pedido pasado.
+- El total **se calcula**, no se guarda: no puede contradecir a sus líneas.
+- Un pedido confirmado **no se modifica**.
+- De la tarjeta solo se conservan el número enmascarado y una referencia simulada.
 
-**3. Un pedido confirmado es inmutable.** Ni añadir, ni retirar, ni volver a confirmar. La regla se concentra en un único punto del agregado para que ninguna operación pueda saltársela por descuido.
+## 🔁 La compra como saga
 
-## Los importes son enteros
+Una compra toca tres servicios y ninguna transacción los cubre a todos. Por eso avanza por pasos que se pueden **reanudar o deshacer**:
 
-`Money` guarda la cantidad en la **unidad mínima de la moneda**. En comercio esto no es un detalle de estilo: el total es la suma de las líneas, y con punto flotante esa suma puede diferir de lo que la persona ve sumando las partes.
-
-La definición es idéntica a la del contexto Catalog, y **esa duplicación es deliberada**: compartir un paquete común de objetos de dominio acoplaría ambos servicios y convertiría cualquier cambio en Catalog en un despliegue de Commerce.
-
-## Verificacion de identidad
-
-El servicio comprueba el testimonio que acompana a cada peticion contra el JWKS del user pool de Cognito ([ADR-004](https://github.com/Nexus-Battle-VI/Nexus-Battle-Infrastructure/blob/main/docs/adr/ADR-004-identity-directory.md)). Se verifica el **token de acceso**, no el de identidad: el de identidad describe al usuario para la interfaz, el de acceso es el que autoriza y el unico cuyo `client_id` puede comprobarse.
-
-La comprobacion de firma la hace [`aws-jwt-verify`](https://github.com/awslabs/aws-jwt-verify). **No se implementa verificacion criptografica a mano**: es la clase de codigo donde un error sutil no falla, sino que acepta tokens falsificados en silencio.
-
-**La proteccion es el comportamiento por defecto.** El guard se registra de forma global y hay que excluir explicitamente lo que deba ser publico con `@Public()`. Al reves, cualquier endpoint nuevo naceria desprotegido y ese olvido no falla ninguna prueba.
-
-| Ruta                                         | Proteccion                                               |
-| -------------------------------------------- | -------------------------------------------------------- |
-| `POST /api/orders`                           | Testimonio valido. El cliente sale del `sub`             |
-| `GET /api/orders`                            | Testimonio valido. Devuelve **solo los pedidos propios** |
-| `GET /api/orders/:id` y todas las mutaciones | Testimonio valido **y propiedad del pedido**             |
-| `GET /api/health/*`                          | **Publica**                                              |
-
-### `customerId` salio del contrato
-
-Estaba en el cuerpo y en la cadena de consulta. Cualquiera podia abrir pedidos a nombre de otra persona, listar los suyos y confirmarlos. Ahora sale del `sub` del testimonio.
-
-Un pedido ajeno responde **404 y no 403**: distinguirlos confirmaria que el pedido existe, y con eso se pueden enumerar pedidos ajenos probando identificadores. Un administrador queda exento.
-
-### Un binario de produccion sin autenticacion no arranca
-
-Con `NODE_ENV=production` y `AUTH_MODE=disabled`, `loadConfig` lanza `ConfigurationError` y el servicio **no llega a escuchar**. Es la traduccion en codigo del blocker de ADR-004: un aviso en el registro se pasa por alto; un arranque que falla, no.
-
-| Variable             | Efecto                                                                      |
-| -------------------- | --------------------------------------------------------------------------- |
-| `AUTH_MODE=disabled` | Se atribuye la **identidad anonima** a toda peticion. Solo desarrollo local |
-| `AUTH_MODE=jwt`      | Exige `COGNITO_USER_POOL_ID` y `COGNITO_CLIENT_ID`                          |
-
-Con `disabled` no se deja pasar sin mas: se atribuye el sujeto literal `anonymous` con todos los roles. Sin proveedor **no se sabe** quien realiza la peticion, y el dato que se guarde debe decirlo. Un registro firmado por `anonymous` es honesto; uno firmado por un identificador sin verificar, no.
-
-**El despliegue corre con `AUTH_MODE=jwt`**, no con `disabled`: este servicio verifica de verdad quien realiza cada peticion, comprobado de extremo a extremo. `disabled` sigue existiendo para desarrollo local, y con `NODE_ENV=production` impide arrancar.
-
-### De donde sale el rol que este servicio aplica
-
-Los roles llegan en el claim `cognito:groups`. **Los grupos que no corresponden a un rol conocido se descartan**: aceptarlos convertiria el pool en una fuente de roles arbitrarios, donde bastaria crear un grupo con cualquier nombre para inventar un permiso.
-
-Ese claim no lo llena el proveedor por su cuenta. **La fuente de verdad del rol
-es Account**, que lo guarda en `account_roles` (PostgreSQL) y lo refleja en los
-grupos del pool para que viaje dentro del testimonio. Conviene saberlo por dos
-motivos:
-
-- Este servicio **no debe consultar el rol a Account** en cada peticion. Lo lee
-  del testimonio, que ya viene firmado, y por eso una caida de Account no tumba
-  la autorizacion de este servicio.
-- Un rol recien concedido **no aparece hasta que se emite un testimonio nuevo**.
-  El anterior sigue siendo valido y sigue diciendo lo que decia cuando se emitio.
-
-Hasta el 2026-08-29 ese reflejo no existia: Account escribia el rol en su base y
-el testimonio viajaba sin `cognito:groups`, de modo que este servicio veia **sin
-ningun rol** a quien se hubiera registrado. No daba sintoma porque ninguna puerta
-de este servicio pide `PLAYER`, pero la divergencia era invisible, no
-inexistente.
-
-## Persistencia
-
-PostgreSQL con **Kysely** ([ADR-012](https://github.com/Nexus-Battle-VI/Nexus-Battle-Infrastructure/blob/main/docs/adr/ADR-012-orm-odm.md)). Kysely es un constructor de consultas, no un ORM: **cada consulta está escrita a la vista**, y no hay carga perezosa que dispare consultas dentro de un bucle sin que aparezcan en el código.
-
-| Variable                      | Efecto                                                       |
-| ----------------------------- | ------------------------------------------------------------ |
-| `PERSISTENCE_DRIVER=memory`   | Repositorio en proceso. **El estado se pierde al reiniciar** |
-| `PERSISTENCE_DRIVER=postgres` | Adaptador real. Exige `DATABASE_URL`                         |
-
-### El esquema no se migra al arrancar
-
-```bash
-npm run migrate
+```mermaid
+stateDiagram-v2
+  direction LR
+  [*] --> Reservando
+  Reservando --> Reservado: hay existencias
+  Reservado --> Entregado: llega al inventario
+  Entregado --> Completado: pedido confirmado
+  Completado --> [*]
+  Reservando --> Fallido: sin existencias
+  Reservado --> Liberando: entrega rechazada
+  Liberando --> Fallido: reserva devuelta
+  Fallido --> [*]
 ```
 
-Es un paso explícito del despliegue, y el motivo es concreto: migrar desde el arranque hace que **varias réplicas migren a la vez**, y que un despliegue con una migración rota deje el servicio en **bucle de reinicio** en lugar de fallar una sola vez, de forma visible.
+Un proceso revisa cada dos segundos las compras a medias. Que una llamada no responda **no demuestra que no ocurrió**: se repite la misma operación con el mismo identificador.
 
-### El dinero manda sobre el esquema
+## 🔧 Cómo se hizo
 
-El importe es `bigint` y no `integer`. Un pedido en COP supera los 2.147.483.647 sin ninguna dificultad, y **desbordar un importe es la clase de error que nadie detecta hasta que cuadra la caja**.
+A cargo de **Team Beta**. Empezó calculando pedidos y se convirtió en el mejor ejemplo del proyecto de cómo coordinar varios servicios sin una transacción común.
 
-`pg` entrega `bigint` como **cadena**, y no por capricho: un entero de 64 bits no cabe en el número de JavaScript, exacto solo hasta 2⁵³−1. La traducción comprueba que la conversión sea exacta y falla si no lo es. Un importe redondeado es peor que un error, porque el error se ve.
+**Lo que se complicó**
 
-**Ni el subtotal de la línea ni el total del pedido se guardan.** Son derivados: el agregado los calcula y `restore` ni siquiera los acepta. Persistirlos crearía una segunda fuente de verdad, y un total que no cuadra con sus líneas es peor que no tener total.
+- **Un correo imposible, cinco veces por segundo.** Diez confirmaciones iban a direcciones que el proveedor no aceptaba, y el servicio insistía cada dos segundos durante días. Ahora la espera se duplica en cada fallo, hasta cinco minutos.
+- **Reiniciar la base mataba el servicio.** Una conexión ociosa cortada por PostgreSQL lanzaba un error que nadie escuchaba, y Node terminaba el proceso. El arreglo fue pequeño; encontrarlo exigió apagar la base a propósito.
+- **Un reintento que llega tarde.** Reservar, entregar y compensar suena simple hasta que una petición vieja aparece después de haber devuelto la reserva. Catalog e Inventory guardan también los rechazos, para no entregar algo que ya se devolvió.
 
-### Las restricciones viven en el motor
+## 🚀 Pruébalo en tu equipo
 
-La clave primaria de las líneas es `(order_id, sku)`: es la invariante de «sin referencias repetidas» puesta en el motor, la misma que `Order.restore` comprueba en el código. Y una restricción exige que la referencia esté normalizada — sin ella, el motor aceptaría `SKU-A` y `sku-a` como dos referencias distintas del mismo pedido.
-
-La moneda vive en el pedido y **no** en cada línea. El dominio exige que todas compartan la del pedido; con una sola columna esa divergencia no se puede ni representar.
-
-Una migración no puede importar el dominio —queda congelada en el tiempo—, así que el vocabulario se repite en SQL. Hay pruebas que comparan ambos y fallan si divergen.
-
-### Pruebas contra el motor real
+Necesitas **Node.js 24**. Por defecto guarda en memoria, así que no hace falta Docker ni base de datos:
 
 ```bash
-npm run test:db
-```
-
-Levantan PostgreSQL 17 en un contenedor con Testcontainers. **Necesitan Docker**, y por eso están fuera de `npm test`: quien trabaja en el dominio o en los casos de uso no debería necesitarlo. El CI ejecuta ambas suites.
-
-Lo que comprueban no se puede comprobar de otra forma: que las restricciones existan de verdad y que el guardado haga lo que dice. Un doble de prueba habría pasado con un esquema equivocado.
-
-## Requisitos
-
-| Herramienta | Versión                                       |
-| ----------- | --------------------------------------------- |
-| Node.js     | 24 LTS (`.nvmrc` fija el major 24)            |
-| npm         | 11 o superior                                 |
-| Docker      | opcional, para construir y ejecutar la imagen |
-
-Este repositorio usa **npm** y `package-lock.json`. No se utilizan pnpm ni yarn.
-
-## Puesta en marcha
-
-```bash
-nvm use
+git clone https://github.com/Dabji/Nexus-Battle-Commerce.git
+cd Nexus-Battle-Commerce
 npm ci
-cp .env.example .env
-npm run dev
+npm run build
+npm start
 ```
 
-Con la configuración por defecto el servicio arranca con el repositorio en memoria y el catálogo local de precios: no requiere base de datos ni otros servicios.
+|                             |                                          |
+| --------------------------- | ---------------------------------------- |
+| Documentación de la API     | <http://localhost:3005/api/docs>         |
+| Estado del servicio         | <http://localhost:3005/api/health/ready> |
+| Pedidos (vacíos al empezar) | <http://localhost:3005/api/orders>       |
 
-Documentación interactiva de la API en `http://localhost:3005/api/docs`.
+Para completar una compra necesita también [Catalog](https://github.com/Dabji/Nexus-Battle-Catalog) y [Player-Inventory](https://github.com/Dabji/Nexus-Battle-Player-Inventory).
 
-## API
+<details>
+<summary><b>🧪 Pruebas</b></summary>
 
-| Método   | Ruta                                | Descripción                                                    |
-| -------- | ----------------------------------- | -------------------------------------------------------------- |
-| `POST`   | `/api/orders`                       | Abre un pedido en borrador                                     |
-| `GET`    | `/api/orders?customerId=`           | Lista los pedidos de un cliente                                |
-| `GET`    | `/api/orders/:orderId`              | Recupera un pedido                                             |
-| `POST`   | `/api/orders/:orderId/lines`        | Añade unidades de un producto                                  |
-| `DELETE` | `/api/orders/:orderId/lines/:sku`   | Retira una referencia                                          |
-| `POST`   | `/api/orders/:orderId/confirmation` | Rechaza 409: la compra debe pasar por payment                  |
-| `POST`   | `/api/orders/:orderId/cancellation` | Cancela el pedido                                              |
-| `GET`    | `/api/health/live`                  | El proceso responde. No consulta dependencias                  |
-| `GET`    | `/api/health/ready`                 | Evalúa las dependencias reales. Responde `503` si alguna falla |
-| `GET`    | `/api/version`                      | Servicio, versión y entorno                                    |
+```bash
+npm run test:unit
+npm run test:integration
+npm run test:coverage   # falla por debajo del 80 %
+npm run test:db         # PostgreSQL real con Testcontainers; requiere Docker
+```
 
-**El contrato de alta de línea no acepta el precio.** Lo determina el catálogo, no quien compra. Un producto que no está a la venta responde `422`, no `404`: el pedido sí existe; lo que no se puede procesar es el contenido.
+</details>
 
-## Scripts
-
-Los mismos que el resto de servicios del producto: `dev`, `build`, `start`, `start:prod`, `typecheck`, `lint`, `lint:fix`, `format`, `format:check`, `test`, `test:unit`, `test:integration`, `test:coverage`. La cobertura mínima exigida es del **80 %** y está configurada como umbral en Jest.
-
-## Estructura
+<details>
+<summary><b>📁 Estructura</b></summary>
 
 ```text
 src/
-  domain/            Order, objetos de valor (Money, Sku, Quantity) y eventos.
-  application/       Casos de uso, puertos, DTO y errores.
-  adapters/
-    inbound/http/    Controladores y contratos HTTP.
-    outbound/        Persistencia, precios y utilidades de sistema.
-  infrastructure/    Configuracion, observabilidad, salud y raiz de composicion.
-test/
-  unit/              Pruebas unitarias por capa.
-  integration/       API real levantada con el modulo completo.
+├── domain/          Pedido, dinero y estados de la compra, sin dependencias
+├── application/     Casos de uso, saga y puertos
+├── adapters/        HTTP, PostgreSQL y clientes de otros servicios
+└── infrastructure/  Configuración, migraciones, salud y arranque
 ```
 
-El dominio no importa NestJS, SDK de AWS, ORM, HTTP ni drivers de base de datos. La restricción se verifica en CI mediante reglas de ESLint.
+</details>
 
-## Versión de TypeScript
+## 📖 Documentación
 
-**TypeScript 5.9.3**, no 7, porque `@nestjs/cli@11.0.24` la declara como dependencia directa. Es la misma decisión que en el resto de servicios NestJS y está registrada en ADR-002.
+- [Guía técnica](docs/guia-tecnica.md): contratos, configuración y detalle de cada historia
+- [Arquitectura y saga de compra](docs/architecture.md)
+- [🎓 Aprende con este repositorio](LEARN.md) · [Cómo contribuir](CONTRIBUTING.md) · [Seguridad](SECURITY.md) · [Cambios](CHANGELOG.md)
 
-## Docker
+## 🧩 Parte de Nexus Battles VI
 
-```bash
-docker build -t nexus-battle-commerce:local .
-docker run --rm -p 3005:3005 nexus-battle-commerce:local
-```
+|     | Repositorio                                                                | Qué hace                                   | Datos / tecnología |
+| --- | -------------------------------------------------------------------------- | ------------------------------------------ | ------------------ |
+| 🎮  | [Web](https://github.com/Dabji/Nexus-Battle-Web)                           | La aplicación: todo lo que ve el jugador   | React              |
+| 🔐  | [Account](https://github.com/Dabji/Nexus-Battle-Account)                   | Registro, sesión, roles y sanciones        | PostgreSQL         |
+| 🎒  | [Player-Inventory](https://github.com/Dabji/Nexus-Battle-Player-Inventory) | Héroes, equipamiento, cofres e inventario  | MongoDB            |
+| 📚  | [Catalog](https://github.com/Dabji/Nexus-Battle-Catalog)                   | Productos, habilidades y su administración | MongoDB            |
+| 🛒  | **Commerce** ← estás aquí                                                  | Carrito, pedidos y pago simulado           | PostgreSQL         |
+| ⚔️  | [Combat](https://github.com/Dabji/Nexus-Battle-Combat)                     | Batallas por turnos, chat e IA de combate  | MongoDB            |
+| 🗺️  | [Missions](https://github.com/Dabji/Nexus-Battle-Missions)                 | Misiones, dificultades y recompensas       | PostgreSQL         |
+| 🏆  | [Tournament](https://github.com/Dabji/Nexus-Battle-Tournament)             | Torneos de doble eliminación               | PostgreSQL         |
+| 🔨  | [Auction](https://github.com/Dabji/Nexus-Battle-Auction)                   | Subastas, pujas y puja automática          | PostgreSQL         |
+| 💰  | [Wallet](https://github.com/Dabji/Nexus-Battle-Wallet)                     | Créditos, reservas y apuestas              | PostgreSQL         |
+| 💬  | [Community](https://github.com/Dabji/Nexus-Battle-Community)               | Comentarios, reseñas y moderación          | PostgreSQL         |
+| 🔔  | [Notifications](https://github.com/Dabji/Nexus-Battle-Notifications)       | Avisos en la campana y correos             | MongoDB            |
+| 🤖  | [Chatbot](https://github.com/Dabji/Nexus-Battle-Chatbot)                   | Asistente propio en Python, sin LLM        | PostgreSQL         |
+| ☁️  | [Infrastructure](https://github.com/Dabji/Nexus-Battle-Infrastructure)     | AWS con Terraform, ADR y despliegue        | Terraform          |
+| 📋  | [Management](https://github.com/Dabji/Nexus-Battle-Management)             | Backlog, historias de usuario y Scrum      | GitHub Projects    |
 
-La imagen es multi-etapa, se ejecuta con el usuario sin privilegios `node`, incluye solo dependencias de producción y no contiene secretos.
+## 👥 Quiénes lo construyeron
 
-## Integración y límites del alcance actual
+<table>
+<tr>
+<td align="center" width="140"><a href="https://github.com/Dabji"><img src="https://github.com/Dabji.png?size=120" width="64" alt="Dabji" /><br /><sub><b>Dabji</b></sub></a><br /><sub>Team Alfa</sub></td>
+<td align="center" width="140"><a href="https://github.com/josemora090525"><img src="https://github.com/josemora090525.png?size=120" width="64" alt="josemora090525" /><br /><sub><b>josemora090525</b></sub></a><br /><sub>Team Alfa</sub></td>
+<td align="center" width="140"><a href="https://github.com/mateo181230-cmyk"><img src="https://github.com/mateo181230-cmyk.png?size=120" width="64" alt="mateo181230-cmyk" /><br /><sub><b>mateo181230-cmyk</b></sub></a><br /><sub>Team Beta</sub></td>
+<td align="center" width="140"><a href="https://github.com/MEDINAX-JUAN"><img src="https://github.com/MEDINAX-JUAN.png?size=120" width="64" alt="MEDINAX-JUAN" /><br /><sub><b>MEDINAX-JUAN</b></sub></a><br /><sub>Team Beta</sub></td>
+<td align="center" width="140"><a href="https://github.com/guishe2207"><img src="https://github.com/guishe2207.png?size=120" width="64" alt="guishe2207" /><br /><sub><b>guishe2207</b></sub></a><br /><sub>Team Gama</sub></td>
+</tr>
+</table>
 
-- El pago es simulado y no existe cobro financiero.
-- **La persistencia por defecto es en memoria y se pierde al reiniciar.** Con `PERSISTENCE_DRIVER=postgres` opera el adaptador real sobre PostgreSQL con Kysely, probado contra un motor en contenedor. El repositorio en memoria no es un resto del andamiaje: es lo que permite probar el dominio y los casos de uso **sin Docker**.
-- Producción exige `COMMERCE_INTEGRATION_MODE=http`, PostgreSQL y JWT. Usa el contrato canónico de Catalog, reserva por lote, entrega idempotente de Inventory y correo durable con Notifications. El modo local es exclusivo de desarrollo.
-- Configurar las cuatro URLs internas y la clave HMAC de `.env.example`; ejecutar la migración 004 antes del binario. El checkout usa `POST /api/orders/:id/payment`; `GET` en esa ruta consulta su estado sin repetir el pago.
-- Solo se paga un pedido del titular del JWT. El país/región y las promociones requieren completar los acuerdos de precio con Account/Catalog; no hay conversión ni descuentos inventados.
-- La migración 004 no permite rollback destructivo de ledgers. Revisar [recuperación y despliegue](docs/architecture.md) antes de publicar.
+<sub>Según el historial de este repositorio. El equipo completo, de 18 personas, está en [Nexus-Battle-Web](https://github.com/Dabji/Nexus-Battle-Web#-equipo).</sub>
 
-## Contribución
+## 📄 Licencia
 
-Se aplican las convenciones descritas en [CONTRIBUTING.md](CONTRIBUTING.md) y la [política de trazabilidad entre repositorios](https://github.com/Nexus-Battle-VI/Nexus-Battle-Management/blob/main/docs/governance/cross-repository-traceability.md) de Management.
+Código bajo [licencia MIT](LICENSE). Proyecto académico de la Universidad Pontificia Bolivariana (UPB). El arte y la marca que aparecen en las capturas se rigen por el [inventario de recursos de Web](https://github.com/Dabji/Nexus-Battle-Web/blob/main/docs/assets/inventario-activos.md).
 
-## Licencia
+---
 
-`Licensing pending project governance`. Este repositorio todavía no tiene una licencia asignada; su definición requiere autorización del gobierno del proyecto.
+<div align="center">
+
+## 🇺🇸 English
+
+</div>
+
+**Commerce** takes a purchase from the cart to the player's inventory. The payment is simulated; the delivery is real.
+
+- **A resumable saga:** reserve in Catalog, deliver in Player-Inventory, confirm, and compensate when a step is refused.
+- **Frozen prices:** every line keeps the price paid; totals are computed, never stored.
+- **No card data:** only a masked number and a simulated reference are kept.
+- **Backoff on email:** retries double their wait, up to five minutes.
+- **Clean + Hexagonal**, 27 test files and an 80% coverage floor.
+
+**Run it:** `npm ci && npm run build && npm start` with Node.js 24. It stores data in memory by default; API docs at <http://localhost:3005/api/docs>.
+
+<details>
+<summary><b>All 15 repositories</b></summary>
+
+|     | Repository                                                                 | What it does                            | Data / tech     |
+| --- | -------------------------------------------------------------------------- | --------------------------------------- | --------------- |
+| 🎮  | [Web](https://github.com/Dabji/Nexus-Battle-Web)                           | The app: everything the player sees     | React           |
+| 🔐  | [Account](https://github.com/Dabji/Nexus-Battle-Account)                   | Sign-up, sessions, roles and sanctions  | PostgreSQL      |
+| 🎒  | [Player-Inventory](https://github.com/Dabji/Nexus-Battle-Player-Inventory) | Heroes, gear, chests and inventory      | MongoDB         |
+| 📚  | [Catalog](https://github.com/Dabji/Nexus-Battle-Catalog)                   | Products, skills and their back office  | MongoDB         |
+| 🛒  | **Commerce** ← you are here                                                | Cart, orders and simulated checkout     | PostgreSQL      |
+| ⚔️  | [Combat](https://github.com/Dabji/Nexus-Battle-Combat)                     | Turn-based battles, chat and combat AI  | MongoDB         |
+| 🗺️  | [Missions](https://github.com/Dabji/Nexus-Battle-Missions)                 | Missions, difficulties and rewards      | PostgreSQL      |
+| 🏆  | [Tournament](https://github.com/Dabji/Nexus-Battle-Tournament)             | Double-elimination tournaments          | PostgreSQL      |
+| 🔨  | [Auction](https://github.com/Dabji/Nexus-Battle-Auction)                   | Auctions, bids and auto-bid             | PostgreSQL      |
+| 💰  | [Wallet](https://github.com/Dabji/Nexus-Battle-Wallet)                     | Credits, holds and stakes               | PostgreSQL      |
+| 💬  | [Community](https://github.com/Dabji/Nexus-Battle-Community)               | Comments, reviews and moderation        | PostgreSQL      |
+| 🔔  | [Notifications](https://github.com/Dabji/Nexus-Battle-Notifications)       | In-app alerts and emails                | MongoDB         |
+| 🤖  | [Chatbot](https://github.com/Dabji/Nexus-Battle-Chatbot)                   | In-house Python assistant, no LLM       | PostgreSQL      |
+| ☁️  | [Infrastructure](https://github.com/Dabji/Nexus-Battle-Infrastructure)     | AWS with Terraform, ADRs and deployment | Terraform       |
+| 📋  | [Management](https://github.com/Dabji/Nexus-Battle-Management)             | Backlog, user stories and Scrum         | GitHub Projects |
+
+</details>
+
+Code under the [MIT License](LICENSE). Academic project of the Universidad Pontificia Bolivariana (UPB).
