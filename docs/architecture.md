@@ -93,7 +93,7 @@ Falla si existen carritos activos duplicados; requiere conciliarlos antes.
 Su rollback es forward-only: no borra historia de compras para volver a un
 binario que no entiende UUID. Publicar una corrección compatible y conservar
 ledgers ante incidentes. Los contratos y el orden de despliegue están en
-[Infrastructure](https://github.com/Nexus-Battle-VI/Nexus-Battle-Infrastructure/blob/develop/docs/contracts/ecommerce-integration-v1.md).
+[Infrastructure](https://github.com/Dabji/Nexus-Battle-Infrastructure/blob/develop/docs/contracts/ecommerce-integration-v1.md).
 
 Liveness solo comprueba el proceso. Readiness comprueba esquema PostgreSQL,
 lectura canónica de Catalog y readiness de Inventory. Notifications puede
