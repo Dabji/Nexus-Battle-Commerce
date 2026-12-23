@@ -28,6 +28,9 @@ updates:
           - '*'
     # Los saltos de versión mayor se deciden a mano.
     ignore:
+      # Kysely 0.29 solo se publica como ESM y este servicio compila a CommonJS.
+      - dependency-name: kysely
+        versions: ['>=0.29.0']
       - dependency-name: '*'
         update-types:
           - version-update:semver-major
